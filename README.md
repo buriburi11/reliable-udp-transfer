@@ -67,7 +67,7 @@ Fast retransmit repairs the hole in one round trip. Because the receiver doesn't
 
 ## Bugs I fixed
 
-Commit `19170ca` fixed two bugs in my first full implementation (`e88e848`). I re-ran that earlier version for this README to confirm both:
+Commit `19170ca` fixed two bugs in my first full implementation (`e88e848`). I re-ran `e88e848` on the trace above to confirm both. Run unmodified, it crashes on the first ACK (the second bug), so to see the first bug on its own I ran it with only the RTTVAR fix patched in:
 
 - **Fast retransmit could never fire.** The once-per-loss guard was inverted: `fastRetransmittedBase == base` instead of `!=`. Since `fastRetransmittedBase` starts at −1, the condition was never true. On the trace above, the old sender logs five duplicate ACKs, never retransmits, and waits out the full RTO before resending all six outstanding segments.
 - **The first RTT sample crashed the sender.** `updateRtt()` set `estimatedRttMs` on the first sample but left `deviationMs` as `null`. Computing `SRTT + 4·RTTVAR` then unboxed a null `Double`, threw inside the ACK-reader thread, and the transfer died with `Error: ACK reader failed`. The fix initializes `RTTVAR = sample / 2`, as RFC 6298 specifies.
