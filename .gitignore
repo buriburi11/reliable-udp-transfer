@@ -1,0 +1,7 @@
+*.class
+*.received
+received/
+*.log
+.DS_Store
+.vscode/
+.idea/

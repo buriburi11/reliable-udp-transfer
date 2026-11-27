@@ -1,10 +1,81 @@
-# UDP Reliable File Transfer
+# Reliable File Transfer over UDP
 
-This project transfers a file from `sender` to `receiver` over UDP, with `proxy`
-in the middle. The sender sends file segments only to the proxy; the proxy
-forwards them to the receiver and relays acknowledgments back. The sender uses
-cumulative ACKs, a bounded sliding window, congestion control, RTT-based timeout
-estimation, retransmissions, and fast retransmit to recover from packet loss.
+A TCP-style reliable transport, built on top of UDP in Java 21. The sender splits a file into 1,000-byte segments and pushes them through a lossy, delaying, reordering proxy to a receiver. It recovers from loss with:
+
+- a **sliding window** with cumulative ACKs
+- **slow start and congestion avoidance** (AIMD on `cwnd`)
+- a **Jacobson/Karels** adaptive retransmission timeout, plus **Karn's algorithm** (no RTT samples taken from retransmitted segments)
+- **fast retransmit** on the third duplicate ACK
+- exponential RTO backoff on timeout
+
+```text
+sender ──DATA──▶ proxy (drop / delay / jitter / reorder / bandwidth cap) ──▶ receiver
+       ◀──ACK───                                                       ◀──
+```
+
+## What I built vs. what was provided
+
+This was Project 2 for a computer networks course. The instructor supplied the starter environment and gave permission to publish it.
+
+**I implemented** the sender's protocol logic in `sender.java`:
+
+| Method | Responsibility |
+|---|---|
+| `sendStep()` | One tick of the send loop: fill the window, check the single DATA timer, fire timeout recovery, choose the next poll delay |
+| `fillWindow()` | Send while `nextSeqNum < base + min(cwnd, maxWindow)`; start the timer only when the flight goes from empty to non-empty |
+| `handleAck()` | Classify a raw ACK as advancing, duplicate, or stale |
+| `handleAdvancingAck()` | Slide `base`, take a Karn-eligible RTT sample, credit `cwnd`, restart or stop the timer |
+| `handleDuplicateAck()` | Count duplicate ACKs; on the third, halve `ssthresh`, set `cwnd`, retransmit `base` once per loss event |
+| `handleTimeout()` | Double the RTO, set `cwnd` to 1, retransmit the whole outstanding flight |
+| `applyAckCredits()` | Slow start (+1 per ACKed segment) below `ssthresh`, additive increase above it |
+| `updateRtt()` | `SRTT`/`RTTVAR` smoothing (α = 1/8, β = 1/4) and `RTO = SRTT + 4·RTTVAR`, clamped to 100 ms–60 s |
+
+**Provided by the instructor:**
+- `proxy.java` and `receiver.java`
+- `test-transfer.sh`
+- the sender's startup and argument parsing, its socket I/O (`transmitFirst`, `retransmit`, the ACK reader thread) and its log formats
+- the test inputs `test.txt`, `empty.bin`, `medium.bin` and `long.bin`
+
+The receiver is **Go-Back-N**: it discards out-of-order segments and re-ACKs the last in-order one. That shapes how loss recovery behaves (see below).
+
+## A loss, traced
+
+Here `long.bin` (48 segments) is sent with a 15 ms delay, a window cap of 8, and segment 5 dropped once by the proxy:
+
+```bash
+MAX_WINDOW=8 bash test-transfer.sh long.bin --delay-ms 15 --drop-data-once 5
+```
+
+```text
+ACK ack=4 rtt=34.682
+CWND cwnd=6 ssthresh=64 phase=slow_start
+DUP_ACK ack=4 count=1          ← segments 6, 7, 8 arrive; receiver still wants 5
+DUP_ACK ack=4 count=2
+DUP_ACK ack=4 count=3
+FAST_RETRANSMIT seq=5          ← third duplicate: resend 5 without waiting for the timer
+CWND cwnd=3 ssthresh=3 phase=congestion_avoidance
+RESEND seq=5 reason=fast_retransmit
+ACK ack=5                      ← hole filled, but Go-Back-N threw away 6–10
+TIMEOUT base=6 resending=5 rto_before=100.000 rto_after=200.000
+RESEND seq=6 reason=timeout
+...
+STATS segments_sent=48 retransmissions=6 dup_acks=5 timeouts=1 final_cwnd=8 avg_rtt=33.631
+PASS: received bytes match long.bin
+```
+
+Fast retransmit repairs the hole in one round trip. Because the receiver doesn't buffer future segments, the rest of the flight still has to come back on the timer.
+
+## Bugs I fixed
+
+Commit `19170ca` fixed two bugs in my first full implementation (`e88e848`). I re-ran that earlier version for this README to confirm both:
+
+- **Fast retransmit could never fire.** The once-per-loss guard was inverted: `fastRetransmittedBase == base` instead of `!=`. Since `fastRetransmittedBase` starts at −1, the condition was never true. On the trace above, the old sender logs five duplicate ACKs, never retransmits, and waits out the full RTO before resending all six outstanding segments.
+- **The first RTT sample crashed the sender.** `updateRtt()` set `estimatedRttMs` on the first sample but left `deviationMs` as `null`. Computing `SRTT + 4·RTTVAR` then unboxed a null `Double`, threw inside the ACK-reader thread, and the transfer died with `Error: ACK reader failed`. The fix initializes `RTTVAR = sample / 2`, as RFC 6298 specifies.
+
+## What I would improve next
+
+- **SACK-style recovery.** With a selective-repeat receiver and SACK blocks, a single loss would cost one retransmission instead of a fast retransmit plus a timeout.
+- **Fast recovery (NewReno).** Inflate `cwnd` on each additional duplicate ACK so the sender keeps sending during recovery instead of stalling.
 
 ## Requirements
 

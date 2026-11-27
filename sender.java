@@ -450,6 +450,7 @@ public class sender {
 
     /** Called with stateLock held for one Karn-eligible RTT sample (milliseconds). */
     private void updateRtt(double sampleMs) {
+        // this updates the rtt estimates. if we have no estimate just divide by 2. else do all this math.
         if (estimatedRttMs == null) {
             estimatedRttMs = sampleMs;
             deviationMs = sampleMs / 2.0;
